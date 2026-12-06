@@ -155,7 +155,4 @@ export async function saveVaultState(scriptUrl, payload = {}) {
           : "Errore durante il salvataggio su Google Drive.",
     };
   }
-}nte il salvataggio su Google Drive.",
-    };
-  }
 }
