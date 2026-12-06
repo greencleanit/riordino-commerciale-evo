@@ -286,7 +286,6 @@ export default function App() {
     }
   };
 
-  // 1. IMPORT LISTINO (Estratto_Listino.csv)
   const importListinoText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const nextItemsMap = new Map();
@@ -372,7 +371,6 @@ export default function App() {
     );
   };
 
-  // 2. IMPORT CONVERSIONE FORNITORI DA 3 LETTERE (Elenco_Fornitori.csv con skiprows=3)
   const importFornitoriText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 3 });
     const byKeyMap = new Map();
@@ -429,7 +427,6 @@ export default function App() {
     );
   };
 
-  // 3. IMPORT DOCUMENTI ACQUISTO / VENDITA (Mesi multipli + Delta giornalieri con upsert su lineKey)
   const importDocumentiText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const detectedDate = extractDDMMFromFilename(fileName);
@@ -461,7 +458,6 @@ export default function App() {
     );
   };
 
-  // 4. IMPORT SOTTOSCORTA (SOTTOSCORTA.csv)
   const importSottoscortaText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const nextItemsMap = new Map();
@@ -610,7 +606,6 @@ export default function App() {
     setStatusMessage("Dati azzerati. Nessun dato modello precaricato.");
   };
 
-  // Aggregazioni centralizzate da documentRows (ricalcolate ad ogni upsert/delta)
   const docAnalytics = useMemo(() => {
     const validTimestamps = documentRows
       .map((r) => r.parsedDate)
@@ -732,7 +727,6 @@ export default function App() {
     };
   }, [documentRows]);
 
-  // Mappa conversione prime 3 lettere -> fornitore
   const supplierLookup = useMemo(() => {
     const byCode = {};
     const byPrefix = {};
@@ -958,7 +952,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 4 PULSANTI DEDICATI PER TIPOLOGIA DI IMPORT */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <button
               type="button"
@@ -1023,7 +1016,6 @@ export default function App() {
             </button>
           </div>
 
-          {/* Modalità Storico/Mensile vs Delta giornaliero per i documenti */}
           <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600 pt-1 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-4">
               <label className="inline-flex items-center gap-2">
@@ -1074,7 +1066,6 @@ export default function App() {
           />
         </header>
 
-        {/* KPI */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
             <div className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -1104,7 +1095,6 @@ export default function App() {
           </div>
         </section>
 
-        {/* NAVIGAZIONE SEZIONI */}
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -1357,10 +1347,6 @@ export default function App() {
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
     </div>
   );
 }
