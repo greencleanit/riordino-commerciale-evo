@@ -23,7 +23,8 @@ import {
   Trash2,
 } from "lucide-react";
 
-const STORAGE_KEY = "riordino_commerciale_evo_snapshot_v3";
+const STORAGE_KEY = "riordino_commerciale_evo_snapshot_v4";
+const EXCLUDED_PREFIXES = ["COM", "ADE", "AMA", "CON"];
 
 function parseItalianNumber(val) {
   if (val === null || val === undefined) return 0;
@@ -154,6 +155,11 @@ function formatEur(val) {
   }).format(Number(val) || 0);
 }
 
+function escapeCsvCell(val) {
+  const str = String(val ?? "");
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
 function buildDocKey(r) {
   return [
     String(r["Cod. documento"] || "").trim(),
@@ -239,8 +245,13 @@ export default function App() {
     "Nessun dato precaricato. Importa i file CSV di Listino, Conversione Fornitori (3 lettere), Documenti e Sottoscorta."
   );
 
+  // Controlli pannellino riordino e lista completa
   const [searchQuery, setSearchQuery] = useState("");
   const [rotationFilter, setRotationFilter] = useState("ALL");
+  const [onlyToReorder, setOnlyToReorder] = useState(false);
+  const [excludeAnomalies, setExcludeAnomalies] = useState(false);
+  const [onlyAnomalies, setOnlyAnomalies] = useState(false);
+  const [pageSize, setPageSize] = useState("ALL");
 
   const activeImportTypeRef = useRef("listino");
   const fileInputRef = useRef(null);
@@ -286,6 +297,7 @@ export default function App() {
     }
   };
 
+  // 1. IMPORT LISTINO (Estratto_Listino.csv)
   const importListinoText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const nextItemsMap = new Map();
@@ -322,7 +334,6 @@ export default function App() {
         criterioFabbisogno: "",
         prezzoListinoAcquisto: 0,
         sconti: [0, 0, 0, 0],
-        prezzoVenditaMedioFallback: 0,
       };
 
       const sconti = [
@@ -371,6 +382,7 @@ export default function App() {
     );
   };
 
+  // 2. IMPORT CONVERSIONE FORNITORI DA 3 LETTERE (Elenco_Fornitori.csv con skiprows=3)
   const importFornitoriText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 3 });
     const byKeyMap = new Map();
@@ -427,6 +439,7 @@ export default function App() {
     );
   };
 
+  // 3. IMPORT DOCUMENTI ACQUISTO / VENDITA (Mesi multipli + Delta giornalieri con upsert su lineKey)
   const importDocumentiText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const detectedDate = extractDDMMFromFilename(fileName);
@@ -458,6 +471,7 @@ export default function App() {
     );
   };
 
+  // 4. IMPORT SOTTOSCORTA (SOTTOSCORTA.csv)
   const importSottoscortaText = (csvText, fileName) => {
     const rows = parseCsvTable(csvText, { delimiter: ";", skipRows: 0 });
     const nextItemsMap = new Map();
@@ -487,7 +501,6 @@ export default function App() {
         criterioFabbisogno: "",
         prezzoListinoAcquisto: 0,
         sconti: [0, 0, 0, 0],
-        prezzoVenditaMedioFallback: 0,
       };
 
       nextItemsMap.set(codArticolo, {
@@ -754,13 +767,22 @@ export default function App() {
     return { byCode, byPrefix, duplicatePrefixes };
   }, [suppliers]);
 
-  const enrichedItems = useMemo(() => {
+  // Esclusione a monte dei prefissi COM, ADE, AMA, CON + calcolo anomalie e riordino
+  const { enrichedItems, excludedCount } = useMemo(() => {
     const mergedCodes = new Set(items.map((i) => i.codArticolo));
     docAnalytics.byArticle.forEach((_, cod) => mergedCodes.add(cod));
 
     const itemByCode = new Map(items.map((i) => [i.codArticolo, i]));
+    let excluded = 0;
+    const rows = [];
 
-    return Array.from(mergedCodes).map((codArticolo) => {
+    Array.from(mergedCodes).forEach((codArticolo) => {
+      const prefix3 = String(codArticolo || "").trim().slice(0, 3).toUpperCase();
+      if (EXCLUDED_PREFIXES.includes(prefix3)) {
+        excluded += 1;
+        return;
+      }
+
       const baseItem = itemByCode.get(codArticolo) || {
         codArticolo,
         descrizione: "",
@@ -791,7 +813,6 @@ export default function App() {
         righeModificateDelta: 0,
       };
 
-      const prefix3 = String(codArticolo || "").trim().slice(0, 3).toUpperCase();
       let supplier = null;
       let matchedBy = "Non censito";
       let isMissing = true;
@@ -837,7 +858,14 @@ export default function App() {
       const valoreRiordinoNetto = propostaRiordino * costoNetto;
       const hasDuplicatePrefix = supplierLookup.duplicatePrefixes.has(prefix3);
 
-      return {
+      const anomalyReasons = [];
+      if (isMissing) anomalyReasons.push("Fornitore/radice mancante");
+      if (hasDuplicatePrefix) anomalyReasons.push("Prefisso duplicato");
+      if (propostaRiordino > 0 && costoNetto <= 0)
+        anomalyReasons.push("Costo netto zero");
+      if (giacenza < 0) anomalyReasons.push("Giacenza negativa");
+
+      rows.push({
         ...baseItem,
         descrizione: baseItem.descrizione || docStats.descrizioneDoc || codArticolo,
         prefix3,
@@ -851,6 +879,8 @@ export default function App() {
         matchedBy,
         isMissing,
         hasDuplicatePrefix,
+        anomalyReasons,
+        hasAnomaly: anomalyReasons.length > 0,
         venditeUnita: docStats.venditeUnita,
         venditeImporto: docStats.venditeImporto,
         acquistiUnita: docStats.acquistiUnita,
@@ -863,8 +893,10 @@ export default function App() {
         propostaRiordino,
         valoreGiacenzaNetto,
         valoreRiordinoNetto,
-      };
+      });
     });
+
+    return { enrichedItems: rows, excludedCount: excluded };
   }, [items, docAnalytics, supplierLookup]);
 
   const filteredRows = useMemo(() => {
@@ -872,20 +904,37 @@ export default function App() {
     return enrichedItems.filter((row) => {
       if (rotationFilter !== "ALL" && row.rotation.code !== rotationFilter)
         return false;
+      if (onlyToReorder && row.propostaRiordino <= 0) return false;
+      if (excludeAnomalies && row.hasAnomaly) return false;
+      if (onlyAnomalies && !row.hasAnomaly) return false;
       if (!q) return true;
       return (
         String(row.codArticolo).toLowerCase().includes(q) ||
         String(row.descrizione).toLowerCase().includes(q) ||
         String(row.prefix3).toLowerCase().includes(q) ||
-        String(row.supplier.ragioneSociale).toLowerCase().includes(q)
+        String(row.supplier.ragioneSociale).toLowerCase().includes(q) ||
+        row.anomalyReasons.join(" ").toLowerCase().includes(q)
       );
     });
-  }, [enrichedItems, searchQuery, rotationFilter]);
+  }, [
+    enrichedItems,
+    searchQuery,
+    rotationFilter,
+    onlyToReorder,
+    excludeAnomalies,
+    onlyAnomalies,
+  ]);
+
+  const visibleRows = useMemo(() => {
+    if (pageSize === "ALL") return filteredRows;
+    const n = parseInt(pageSize, 10) || 100;
+    return filteredRows.slice(0, n);
+  }, [filteredRows, pageSize]);
 
   const kpis = useMemo(() => {
     const totaleArticoli = enrichedItems.length;
     const daRiordinare = enrichedItems.filter((i) => i.propostaRiordino > 0).length;
-    const nonCensiti = enrichedItems.filter((i) => i.isMissing).length;
+    const anomalieCount = enrichedItems.filter((i) => i.hasAnomaly).length;
     const valoreRiordinoTot = enrichedItems.reduce(
       (s, i) => s + i.valoreRiordinoNetto,
       0
@@ -893,9 +942,32 @@ export default function App() {
     return {
       totaleArticoli,
       daRiordinare,
-      nonCensiti,
+      anomalieCount,
       valoreRiordinoTot,
     };
+  }, [enrichedItems]);
+
+  const supplierOrderSummary = useMemo(() => {
+    const map = new Map();
+    enrichedItems
+      .filter((i) => i.propostaRiordino > 0)
+      .forEach((row) => {
+        const key = `${row.supplier.codFornitore || "ND"}__${row.supplier.ragioneSociale}`;
+        const cur = map.get(key) || {
+          codFornitore: row.supplier.codFornitore || "ND",
+          ragioneSociale: row.supplier.ragioneSociale,
+          righe: 0,
+          pezzi: 0,
+          valoreNetto: 0,
+          anomalie: 0,
+        };
+        cur.righe += 1;
+        cur.pezzi += row.propostaRiordino;
+        cur.valoreNetto += row.valoreRiordinoNetto;
+        if (row.hasAnomaly) cur.anomalie += 1;
+        map.set(key, cur);
+      });
+    return Array.from(map.values()).sort((a, b) => b.valoreNetto - a.valoreNetto);
   }, [enrichedItems]);
 
   const rotationChartData = useMemo(() => {
@@ -913,6 +985,60 @@ export default function App() {
     return Object.values(map);
   }, [enrichedItems]);
 
+  const handleExportRiordinoCsv = () => {
+    const rowsToExport = filteredRows.filter((r) => r.propostaRiordino > 0);
+    const sourceList = rowsToExport.length > 0 ? rowsToExport : filteredRows;
+    const headers = [
+      "Codice articolo",
+      "Descrizione",
+      "Radice 3 lett.",
+      "Cod. Fornitore",
+      "Fornitore",
+      "Giacenza",
+      "Ordinato",
+      "Liv. Riord.",
+      "Vendite",
+      "Consumo/gg",
+      "Costo Netto",
+      "Proposta Riordino",
+      "Valore Riordino Netto",
+      "Anomalie",
+    ];
+    const lines = [
+      headers.map(escapeCsvCell).join(";"),
+      ...sourceList.map((r) =>
+        [
+          r.codArticolo,
+          r.descrizione,
+          r.prefix3,
+          r.supplier.codFornitore,
+          r.supplier.ragioneSociale,
+          r.giacenza,
+          r.ordinato,
+          r.scortaMinima,
+          r.venditeUnita,
+          (Number(r.consumoMedioGiornaliero) || 0).toFixed(2),
+          (Number(r.costoNetto) || 0).toFixed(2),
+          r.propostaRiordino,
+          (Number(r.valoreRiordinoNetto) || 0).toFixed(2),
+          r.anomalyReasons.join(" | "),
+        ]
+          .map(escapeCsvCell)
+          .join(";")
+      ),
+    ];
+
+    const blob = new Blob([`\uFEFF${lines.join("\r\n")}`], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "proposta_riordino.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 p-4 md:p-6">
       <div className="max-w-7xl mx-auto space-y-6">
@@ -920,18 +1046,29 @@ export default function App() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h1 className="text-xl md:text-2xl font-bold text-slate-900">
-                Modello di Riordino Commerciale — Import Flussi e Registro Documenti
+                Modello di Riordino Commerciale — Import Flussi, Riordino e Reportistica
               </h1>
-              <p className="text-sm text-slate-600">{statusMessage}</p>
+              <p className="text-sm text-slate-600">
+                {statusMessage} · Prefissi esclusi:{" "}
+                <strong>{EXCLUDED_PREFIXES.join(", ")}</strong> ({excludedCount} articoli esclusi)
+              </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleExportRiordinoCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-300 text-blue-900 bg-blue-50 hover:bg-blue-100"
+              >
+                <Download className="w-4 h-4" />
+                Esporta Riordino CSV
+              </button>
               <button
                 type="button"
                 onClick={handleExportSnapshot}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white hover:bg-slate-50"
               >
                 <Download className="w-4 h-4" />
-                Esporta Snapshot JSON
+                Snapshot JSON
               </button>
               <button
                 type="button"
@@ -1066,10 +1203,11 @@ export default function App() {
           />
         </header>
 
+        {/* KPI */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
             <div className="text-xs text-slate-500 flex items-center gap-1.5">
-              <Database className="w-4 h-4" /> Articoli Censiti / Movimentati
+              <Database className="w-4 h-4" /> Articoli Attivi (esclusi {EXCLUDED_PREFIXES.join(",")})
             </div>
             <div className="text-2xl font-bold mt-1">{kpis.totaleArticoli}</div>
           </div>
@@ -1081,9 +1219,9 @@ export default function App() {
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
             <div className="text-xs text-slate-500 flex items-center gap-1.5">
-              <AlertTriangle className="w-4 h-4" /> Senza Fornitore / Radice
+              <AlertTriangle className="w-4 h-4" /> Articoli con Anomalie
             </div>
-            <div className="text-2xl font-bold mt-1">{kpis.nonCensiti}</div>
+            <div className="text-2xl font-bold mt-1">{kpis.anomalieCount}</div>
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
             <div className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -1095,6 +1233,7 @@ export default function App() {
           </div>
         </section>
 
+        {/* NAVIGAZIONE SEZIONI */}
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -1105,7 +1244,18 @@ export default function App() {
                 : "bg-white border border-slate-200 text-slate-700"
             }`}
           >
-            Proposta Riordino & Analisi
+            Pannellino Riordino & Lista ({filteredRows.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("reportistica")}
+            className={`px-4 py-2 rounded-lg text-sm font-medium ${
+              activeTab === "reportistica"
+                ? "bg-slate-900 text-white"
+                : "bg-white border border-slate-200 text-slate-700"
+            }`}
+          >
+            Reportistica Fornitori & Anomalie ({supplierOrderSummary.length})
           </button>
           <button
             type="button"
@@ -1133,28 +1283,83 @@ export default function App() {
 
         {activeTab === "riordino" && (
           <div className="space-y-6">
-            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
-              <div className="relative flex-1 min-w-[240px]">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  placeholder="Cerca codice articolo, descrizione, radice 3 lett. o fornitore..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
+            {/* PANNELLINO RIORDINO E FILTRI LISTA COMPLETA */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="relative flex-1 min-w-[240px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    placeholder="Cerca codice articolo, descrizione, radice 3 lett., fornitore o anomalia..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <select
+                  value={rotationFilter}
+                  onChange={(e) => setRotationFilter(e.target.value)}
+                  className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                >
+                  <option value="ALL">Tutte le coperture</option>
+                  <option value="VELOCI">Veloci (≤ 30 gg)</option>
+                  <option value="LENTI">Lenti (31–60 gg)</option>
+                  <option value="FERMI">Fermi (&gt; 60 gg)</option>
+                  <option value="ND">Senza consumo</option>
+                </select>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <span>Mostra:</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => setPageSize(e.target.value)}
+                    className="border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white"
+                  >
+                    <option value="ALL">Tutti ({filteredRows.length})</option>
+                    <option value="100">100 righe</option>
+                    <option value="250">250 righe</option>
+                    <option value="500">500 righe</option>
+                  </select>
+                </label>
               </div>
-              <select
-                value={rotationFilter}
-                onChange={(e) => setRotationFilter(e.target.value)}
-                className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
-              >
-                <option value="ALL">Tutte le coperture</option>
-                <option value="VELOCI">Veloci (≤ 30 gg)</option>
-                <option value="LENTI">Lenti (31–60 gg)</option>
-                <option value="FERMI">Fermi (&gt; 60 gg)</option>
-                <option value="ND">Senza consumo</option>
-              </select>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={onlyToReorder}
+                      onChange={(e) => setOnlyToReorder(e.target.checked)}
+                    />
+                    <span>Solo da riordinare (proposta &gt; 0)</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={excludeAnomalies}
+                      onChange={(e) => {
+                        setExcludeAnomalies(e.target.checked);
+                        if (e.target.checked) setOnlyAnomalies(false);
+                      }}
+                    />
+                    <span>Nascondi anomalie</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={onlyAnomalies}
+                      onChange={(e) => {
+                        setOnlyAnomalies(e.target.checked);
+                        if (e.target.checked) setExcludeAnomalies(false);
+                      }}
+                    />
+                    <span>Solo anomalie da sistemare</span>
+                  </label>
+                </div>
+                <div className="text-slate-600">
+                  Visualizzati <strong>{visibleRows.length}</strong> su{" "}
+                  <strong>{filteredRows.length}</strong> articoli filtrati
+                </div>
+              </div>
             </div>
 
             {enrichedItems.length > 0 && (
@@ -1200,21 +1405,26 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredRows.length === 0 ? (
+                  {visibleRows.length === 0 ? (
                     <tr>
                       <td colSpan={11} className="p-6 text-center text-slate-500">
-                        Nessun articolo caricato. Usa i pulsanti di import in alto per caricare i file CSV.
+                        Nessun articolo visualizzabile con i filtri attuali o nessun file importato.
                       </td>
                     </tr>
                   ) : (
-                    filteredRows.slice(0, 200).map((row) => (
+                    visibleRows.map((row) => (
                       <tr key={row.codArticolo} className="hover:bg-slate-50">
                         <td className="p-3">
-                          <div className="font-semibold text-slate-900">
-                            {row.codArticolo}
+                          <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-1">
+                            <span>{row.codArticolo}</span>
                             {row.righeModificateDelta > 0 ? (
-                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
                                 Delta ({row.righeModificateDelta})
+                              </span>
+                            ) : null}
+                            {row.hasAnomaly ? (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800">
+                                {row.anomalyReasons.join(", ")}
                               </span>
                             ) : null}
                           </div>
@@ -1258,6 +1468,109 @@ export default function App() {
                         </td>
                       </tr>
                     ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {activeTab === "reportistica" && (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm overflow-x-auto">
+              <h2 className="text-sm font-semibold text-slate-800 mb-3">
+                Sintesi Proposta Riordino per Fornitore
+              </h2>
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-100 text-slate-700 border-b border-slate-200">
+                  <tr>
+                    <th className="p-3">Cod. Fornitore</th>
+                    <th className="p-3">Fornitore</th>
+                    <th className="p-3 text-right">Articoli</th>
+                    <th className="p-3 text-right">Pezzi Proposti</th>
+                    <th className="p-3 text-right">Valore Netto</th>
+                    <th className="p-3 text-right">Righe con Anomalie</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {supplierOrderSummary.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="p-6 text-center text-slate-500">
+                        Nessuna proposta di riordino attiva al momento.
+                      </td>
+                    </tr>
+                  ) : (
+                    supplierOrderSummary.map((s) => (
+                      <tr key={`${s.codFornitore}_${s.ragioneSociale}`}>
+                        <td className="p-3 font-mono">{s.codFornitore}</td>
+                        <td className="p-3 font-medium">{s.ragioneSociale}</td>
+                        <td className="p-3 text-right">{s.righe}</td>
+                        <td className="p-3 text-right font-semibold">{s.pezzi}</td>
+                        <td className="p-3 text-right font-bold text-blue-700">
+                          {formatEur(s.valoreNetto)}
+                        </td>
+                        <td className="p-3 text-right">
+                          {s.anomalie > 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800">
+                              {s.anomalie}
+                            </span>
+                          ) : (
+                            "0"
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm overflow-x-auto">
+              <h2 className="text-sm font-semibold text-slate-800 mb-3">
+                Registro Anomalie da Sistemare ({enrichedItems.filter((i) => i.hasAnomaly).length})
+              </h2>
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-100 text-slate-700 border-b border-slate-200">
+                  <tr>
+                    <th className="p-3">Articolo</th>
+                    <th className="p-3">Radice</th>
+                    <th className="p-3">Fornitore</th>
+                    <th className="p-3 text-right">Giacenza</th>
+                    <th className="p-3 text-right">Costo Netto</th>
+                    <th className="p-3 text-right">Proposta</th>
+                    <th className="p-3">Motivazione Anomalia</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {enrichedItems.filter((i) => i.hasAnomaly).length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-6 text-center text-slate-500">
+                        Nessuna anomalia rilevata sui dati caricati.
+                      </td>
+                    </tr>
+                  ) : (
+                    enrichedItems
+                      .filter((i) => i.hasAnomaly)
+                      .map((row) => (
+                        <tr key={`anom_${row.codArticolo}`}>
+                          <td className="p-3">
+                            <div className="font-semibold">{row.codArticolo}</div>
+                            <div className="text-slate-500 truncate max-w-xs">
+                              {row.descrizione}
+                            </div>
+                          </td>
+                          <td className="p-3 font-mono">{row.prefix3 || "-"}</td>
+                          <td className="p-3">{row.supplier.ragioneSociale}</td>
+                          <td className="p-3 text-right">{row.giacenza}</td>
+                          <td className="p-3 text-right">
+                            {formatEur(row.costoNetto)}
+                          </td>
+                          <td className="p-3 text-right">{row.propostaRiordino}</td>
+                          <td className="p-3 text-rose-700 font-medium">
+                            {row.anomalyReasons.join(" · ")}
+                          </td>
+                        </tr>
+                      ))
                   )}
                 </tbody>
               </table>
@@ -1350,3 +1663,4 @@ export default function App() {
     </div>
   );
 }
+
