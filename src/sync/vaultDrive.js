@@ -122,6 +122,7 @@ export async function saveVaultState(scriptUrl, payload = {}) {
       },
       body: JSON.stringify({
         action: "save",
+        createArchiveCopy: true,
         payload: normalizedPayload,
       }),
       redirect: "follow",
@@ -152,6 +153,9 @@ export async function saveVaultState(scriptUrl, payload = {}) {
         err && err.message
           ? err.message
           : "Errore durante il salvataggio su Google Drive.",
+    };
+  }
+}nte il salvataggio su Google Drive.",
     };
   }
 }
